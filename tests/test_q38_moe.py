@@ -212,3 +212,17 @@ def test_adapter_padded_matches_loop():
     gr = torch.autograd.grad(ref, (TA, TB, m.ad_cb, m.ad_sa), g)
     for u, v in zip(ga, gr):
         assert torch.allclose(u, v, atol=1e-5)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the per-expert act_bits 0 path is CUDA inference")
+def test_act_bits_0_cuda_matches_cpu():
+    """act_bits 0 on CUDA (one exact fp32 product per expert, no padding to the hottest expert) gives the CPU padded
+    path's output, up to the final bf16 rounding"""
+    mod, _, offs, x = _setup()
+    mod.act_bits = 0
+    with torch.no_grad():
+        y_cpu = mod(x, offs)
+        mod.to("cuda").invalidate()
+        y_cuda = mod(x.cuda(), offs).float().cpu()
+    torch.testing.assert_close(y_cuda, y_cpu, atol=2e-2, rtol=1e-2)
