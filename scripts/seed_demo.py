@@ -65,11 +65,10 @@ def write_demo_runs(root, seed=0, steps=1200, force=False):
             for step in range(0, steps + 1, 10):
                 if step in eval_set:
                     v = val_final if step == steps else _curve(rng, final, step, 6.2, 300, 0.01)
-                    emit(step, val_loss=v, val_ppl=math.exp(v))
+                    emit(step, val_loss=v, val_ppl=math.exp(v), **({"final": True} if step == steps else {}))
                 emit_train(step)
             if steps % 10:
                 emit_train(steps)
-            if steps not in eval_set:
                 emit(steps, val_loss=val_final, val_ppl=math.exp(val_final), final=True)
         lg.result("val_train", val_final, step=steps)
         lg.event("finished", steps)

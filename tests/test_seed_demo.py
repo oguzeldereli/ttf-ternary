@@ -51,6 +51,16 @@ def test_seed_demo_deterministic_and_refuses_overwrite(tmp_path):
     assert first != other
 
 
+def test_seed_demo_final_line_off_grid(tmp_path):
+    """steps not a multiple of 10 (or of the eval interval) still ends with the trainer's final line"""
+    S.write_demo_runs(str(tmp_path), seed=0, steps=25)
+    lines = [json.loads(x) for x in (tmp_path / "demo-ttf" / "metrics.jsonl").read_text().splitlines()]
+    finals = [x for x in lines if x.get("final")]
+    assert len(finals) == 1 and finals[0]["step"] == 25 and finals[0]["val_loss"] == 4.470
+    assert R.load_curve(str(tmp_path / "demo-ttf" / "metrics.jsonl"), "val_loss")[25] == 4.470
+    assert R.load_curve(str(tmp_path / "demo-ttf" / "metrics.jsonl"), "loss")[25]
+
+
 def test_seed_demo_cli(tmp_path, capsys):
     assert S.main([str(tmp_path / "demo"), "--steps", "20"]) == 0
     out = capsys.readouterr().out
