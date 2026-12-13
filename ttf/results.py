@@ -170,6 +170,46 @@ def current(records):
     return cur
 
 
+def config_diffs(a, b):
+    """the config keys on which two run configs differ, as (key, a_value, b_value) sorted by key; a missing
+    key (or a missing config) reads as None"""
+    a, b = a or {}, b or {}
+    return [(k, a.get(k), b.get(k)) for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)]
+
+
+def latest_results(cur, run_id):
+    """{metric: value} for one run from the records in force, the latest record per metric"""
+    out = {}
+    for r in sorted(cur.values(), key=lambda x: x.get("time", "")):
+        if r.get("type") == "result" and r.get("run") == run_id:
+            out[r["metric"]] = r["value"]
+    return out
+
+
+def load_curve(path, metric):
+    """{step: value} for one numeric metric from a run's metrics.jsonl (the trainer's per-step lines and its
+    eval lines in one file); damaged lines and non-numeric values are skipped, a later line for a step wins,
+    and a missing file reads as an empty curve"""
+    out = {}
+    if not os.path.exists(path):
+        return out
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            v, s = rec.get(metric), rec.get("step")
+            if isinstance(s, float) and s.is_integer():
+                s = int(s)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and isinstance(s, int):
+                out[s] = float(v)
+    return out
+
+
 def ingest(paths, db=None):
     """merge records files into the database, skipping ids it already holds; returns (added, skipped)"""
     have = {r["id"] for r in load(db)}
