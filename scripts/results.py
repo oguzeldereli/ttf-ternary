@@ -87,13 +87,11 @@ def main():
         print(R.add("note", db, text=a.text, runs=[x for x in a.runs.split(",") if x] or None,
                     tags=[x for x in a.tags.split(",") if x] or None))
     elif a.cmd in ("result", "event"):
-        m = runs_matching(cur, a.run)
-        if len(m) != 1:
-            sys.exit(f"run {a.run!r}: {len(m)} matches {m[:5]}")
+        rid = _one_run(cur, a.run)
         if a.cmd == "result":
-            print(R.add("result", db, run=m[0], metric=a.metric, value=a.value, n=a.n, eval=a.eval))
+            print(R.add("result", db, run=rid, metric=a.metric, value=a.value, n=a.n, eval=a.eval))
         else:
-            print(R.add("event", db, run=m[0], status=a.status, step=a.step, reason=a.reason))
+            print(R.add("event", db, run=rid, status=a.status, step=a.step, reason=a.reason))
     elif a.cmd == "status":
         last = {}
         for r_ in cur.values():
@@ -171,7 +169,12 @@ def main():
             cv = R.load_curve(p, a.metric)
             if not cv:
                 sys.exit(f"{dd}: no numeric {a.metric!r} in {p}")
-            curves.append((os.path.basename(os.path.normpath(dd)), cv))
+            curves.append((os.path.normpath(dd), cv))
+        seen = {}
+        for i, (dd, _) in enumerate(curves):
+            seen.setdefault(os.path.basename(dd), []).append(i)
+        curves = [(dd if len(seen[os.path.basename(dd)]) > 1 else os.path.basename(dd), cv)
+                  for dd, cv in curves]
         steps = sorted({s for _, cv in curves for s in cv if s % a.stride == 0})
         heads = [n for n, _ in curves]
         print(f"{'step':>8s}  " + "  ".join(f"{n:>12s}" for n in heads))

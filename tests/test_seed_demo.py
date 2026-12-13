@@ -8,7 +8,7 @@ from ttf import results as R
 
 
 def _write_metrics(root):
-    ids = S.write_demo_runs(str(root), seed=0, steps=200)
+    ids = S.write_demo_runs(str(root), seed=0, steps=400)
     assert len(ids) == 3
     runs = {}
     for name in ("demo-ttf", "demo-bitnet", "demo-fp32"):
@@ -17,10 +17,13 @@ def _write_metrics(root):
         runs[name] = run
         assert run["id"] == ids[("demo-ttf", "demo-bitnet", "demo-fp32").index(name)]
         curve = R.load_curve(str(root / name / "metrics.jsonl"), "val_loss")
-        assert curve and max(curve) == 200 and curve[200] < curve[min(curve)]
+        assert curve and max(curve) == 400 and curve[400] < curve[200]
+        assert 0 not in curve                       # the trainer never evals at step 0
+        loss_steps = R.load_curve(str(root / name / "metrics.jsonl"), "loss")
+        assert max(loss_steps) == 390               # train lines stop before the final step
         res = [r for r in recs if r["type"] == "result"]
-        assert res and res[0]["metric"] == "val_train"
-        assert abs(res[0]["value"] - curve[200]) < 1e-9
+        assert res and res[0]["metric"] == "val_train" and res[0]["n"] == 320
+        assert abs(res[0]["value"] - curve[400]) < 1e-9
     return runs
 
 
@@ -39,16 +42,16 @@ def test_seed_demo_runs_and_ingest(tmp_path):
 
 
 def test_seed_demo_deterministic_and_refuses_overwrite(tmp_path):
+    loss_path = str(tmp_path / "demo-ttf" / "metrics.jsonl")
     S.write_demo_runs(str(tmp_path), seed=3, steps=50)
-    first = R.load_curve(str(tmp_path / "demo-ttf" / "metrics.jsonl"), "val_loss")
+    first = R.load_curve(loss_path, "loss")
     with pytest.raises(FileExistsError):
         S.write_demo_runs(str(tmp_path), seed=3, steps=50)
     S.write_demo_runs(str(tmp_path), seed=3, steps=50, force=True)
-    again = R.load_curve(str(tmp_path / "demo-ttf" / "metrics.jsonl"), "val_loss")
-    assert first == again
+    assert R.load_curve(loss_path, "loss") == first       # same seed, same curves
     S.write_demo_runs(str(tmp_path), seed=4, steps=50, force=True)
-    other = R.load_curve(str(tmp_path / "demo-ttf" / "metrics.jsonl"), "val_loss")
-    assert first != other
+    assert R.load_curve(loss_path, "loss") != first       # a different seed moves the train curve
+    assert R.load_curve(loss_path, "val_loss") == {50: 4.470}
 
 
 def test_seed_demo_final_line_off_grid(tmp_path):
@@ -58,7 +61,8 @@ def test_seed_demo_final_line_off_grid(tmp_path):
     finals = [x for x in lines if x.get("final")]
     assert len(finals) == 1 and finals[0]["step"] == 25 and finals[0]["val_loss"] == 4.470
     assert R.load_curve(str(tmp_path / "demo-ttf" / "metrics.jsonl"), "val_loss")[25] == 4.470
-    assert R.load_curve(str(tmp_path / "demo-ttf" / "metrics.jsonl"), "loss")[25]
+    loss = R.load_curve(str(tmp_path / "demo-ttf" / "metrics.jsonl"), "loss")
+    assert max(loss) == 20 and 25 not in loss       # no train line at the final step
 
 
 def test_seed_demo_cli(tmp_path, capsys):

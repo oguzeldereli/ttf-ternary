@@ -89,6 +89,8 @@ def test_config_diffs():
     assert R.config_diffs(None, {"x": 1}) == [("x", None, 1)]
     assert R.config_diffs({}, {}) == []
     assert R.config_diffs({"a": True}, {"a": 1}) == [("a", True, 1)]   # True == 1, different settings
+    nan = float("nan")
+    assert R.config_diffs({"lr": nan}, {"lr": nan}) == []
 
 
 def test_latest_results(tmp_path):
@@ -100,6 +102,9 @@ def test_latest_results(tmp_path):
     cur = R.current(R.load(db))
     assert R.latest_results(cur, rid) == {"val_train": 2.0, "wiki_fixed": 4.0}
     assert R.latest_results(cur, "nope") == {}
+    cur["damaged"] = {"id": "damaged", "type": "result", "run": rid, "metric": "broken"}   # no value
+    cur["wordy"] = {"id": "wordy", "type": "result", "run": rid, "metric": "speed", "value": "fast"}
+    assert R.latest_results(cur, rid) == {"val_train": 2.0, "wiki_fixed": 4.0}
 
 
 def test_load_curve(tmp_path):
@@ -117,6 +122,9 @@ def test_load_curve(tmp_path):
     assert R.load_curve(str(p), "val_loss") == {0: 5.0, 10: 3.5}
     assert R.load_curve(str(p), "loss") == {20: 1.0}
     assert R.load_curve(str(tmp_path / "missing.jsonl"), "val_loss") == {}
+    bad = tmp_path / "bad.bin"
+    bad.write_bytes(b'\xff\xfe not utf8\n{"step": 1, "val_loss": 2.0}\n')
+    assert R.load_curve(str(bad), "val_loss") == {1: 2.0}
 
 
 def test_cli_diff_and_curves(tmp_path, monkeypatch, capsys):
@@ -130,7 +138,7 @@ def test_cli_diff_and_curves(tmp_path, monkeypatch, capsys):
     S.main()
     out = capsys.readouterr().out
     assert "mode" in out and "ttf" in out and "bitnet" in out
-    assert "val_train" in out and "4.47" in out
+    assert "val_train" in out and "4.47" in out and "0.052" in out   # B - A delta column
     for name, vals in (("run-a", {0: 5.0, 100: 4.5}), ("run-b", {0: 5.0, 100: 4.6})):
         d = tmp_path / name
         d.mkdir()
@@ -146,6 +154,21 @@ def test_cli_diff_and_curves(tmp_path, monkeypatch, capsys):
                                       str(tmp_path / "run-a"), "--metric", "val_loss", "--stride", "0"])
     with pytest.raises(SystemExit):
         S.main()
+    monkeypatch.setattr(sys, "argv", ["results.py", "--db", db, "curves",
+                                      str(tmp_path / "run-a"), str(tmp_path / "run-b"),
+                                      "--metric", "val_loss", "--stride", "1000"])
+    S.main()
+    rows = capsys.readouterr().out.splitlines()
+    assert len(rows) == 4 and rows[1].split()[0] == "0"      # header + step-0 row + 2 footers
+    for sub in ("a", "b"):                                    # duplicate basenames print full paths
+        d = tmp_path / sub / "run"
+        d.mkdir(parents=True)
+        (d / "metrics.jsonl").write_text(json.dumps({"step": 0, "val_loss": 1.0}) + "\n")
+    monkeypatch.setattr(sys, "argv", ["results.py", "--db", db, "curves",
+                                      str(tmp_path / "a" / "run"), str(tmp_path / "b" / "run"),
+                                      "--metric", "val_loss"])
+    S.main()
+    assert str(tmp_path / "a" / "run") in capsys.readouterr().out
 
 
 def test_current_skips_records_without_id():

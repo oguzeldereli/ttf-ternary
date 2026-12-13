@@ -4,10 +4,13 @@
 
 OUT_DIR (default demo-runs/) gets one run directory per method of the demo recipe
 (demo-15m: TTF, BitNet b1.58, full precision), each with records.jsonl in the
-trainer's format and a metrics.jsonl curve converging to that method's measured
-final validation loss. The records say so in their purpose: this is seed data for
-offline command practice, not training output. Refuses to overwrite existing demo
-files unless --force is given (which rewrites only those files in the three dirs).
+trainer's format and a metrics.jsonl curve converging to that method's final
+validation loss in the README quickstart table (3-seed means). Train lines are
+written every 10 steps, eval lines at the recipe's eval interval, and the final
+line closes the file, mirroring the trainer's line order and step range. The
+records say so in their purpose: this is seed data for offline command
+practice, not training output. Refuses to overwrite existing demo files unless
+--force is given (which rewrites only those files in the three dirs).
 """
 import argparse, json, math, os, random, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -16,10 +19,11 @@ from ttf import results as R   # noqa: E402
 _BASE = {"preset": "s15", "seq-len": 1024, "batch-size": 16, "accum": 1, "warmup": 60,
          "eval-interval": 200, "eval-iters": 20, "ttf-rank": 256, "ttf-theta": 16}
 # name, config beyond the shared base, final validation loss the curve converges to
+# (the README quickstart table: 3 seeds each on the demo recipe)
 _DEMOS = (("demo-ttf", {"mode": "ttf", "lr": 3e-3, "min-lr": 3e-4}, 4.470),
           ("demo-bitnet", {"mode": "bitnet", "lr": 3e-3, "min-lr": 3e-4}, 4.522),
           ("demo-fp32", {"mode": "fp32", "lr": 1.5e-3, "min-lr": 1.5e-4}, 4.463))
-_TOKENS_PER_STEP = 16 * 1024
+_TOKENS_PER_STEP = _BASE["accum"] * _BASE["batch-size"] * _BASE["seq-len"]
 
 
 def _curve(rng, final, step, start, tau, noise):
@@ -54,23 +58,19 @@ def write_demo_runs(root, seed=0, steps=1200, force=False):
             def emit(step, **kw):
                 f.write(json.dumps({"step": step, **kw}) + "\n")
             lg.event("running", 0)
-            eval_steps = list(range(0, steps + 1, 200)) or [0]
-            if eval_steps[-1] != steps:
-                eval_steps.append(steps)
-            eval_set = set(eval_steps)
             def emit_train(step):
                 base = final + 0.3 + (6.5 - final - 0.3) * math.exp(-step / 250)
                 emit(step, loss=base + rng.gauss(0.0, 0.03), loss_mean=base + rng.gauss(0.0, 0.01),
                      lr=extra["lr"], touched_origin=0, tokens=(step + 1) * _TOKENS_PER_STEP)
-            for step in range(0, steps + 1, 10):
-                if step in eval_set:
-                    v = val_final if step == steps else _curve(rng, final, step, 6.2, 300, 0.01)
-                    emit(step, val_loss=v, val_ppl=math.exp(v), **({"final": True} if step == steps else {}))
+            # the trainer's shape: train lines for steps 0..steps-1, evals at step > 0
+            # multiples of the eval interval, then one val-only final line at step == steps
+            for step in range(0, steps, 10):
                 emit_train(step)
-            if steps % 10:
-                emit_train(steps)
-                emit(steps, val_loss=val_final, val_ppl=math.exp(val_final), final=True)
-        lg.result("val_train", val_final, step=steps)
+                if step > 0 and step % _BASE["eval-interval"] == 0:
+                    v = _curve(rng, final, step, 6.2, 300, 0.01)
+                    emit(step, val_loss=v, val_ppl=math.exp(v))
+            emit(steps, val_loss=val_final, val_ppl=math.exp(val_final), final=True)
+        lg.result("val_train", val_final, n=_BASE["eval-iters"] * max(_BASE["batch-size"], 16), step=steps)
         lg.event("finished", steps)
         ids.append(lg.id)
     return ids
@@ -85,7 +85,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     try:
         ids = write_demo_runs(a.out, seed=a.seed, steps=a.steps, force=a.force)
-    except (FileExistsError, ValueError) as e:
+    except (FileExistsError, ValueError, OSError) as e:
         print(f"seed_demo: {e}", file=sys.stderr)
         return 2
     for (name, _, final), rid in zip(_DEMOS, ids):
