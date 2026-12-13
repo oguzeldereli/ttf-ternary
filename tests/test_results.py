@@ -1,5 +1,5 @@
 """The results database (ttf/results.py): records, supersedes, ingest, the run log."""
-import json
+import json, sys
 
 import pytest
 
@@ -81,6 +81,94 @@ def test_cli_does_not_double_an_end(tmp_path, monkeypatch):
         T.cli()
     assert [r["status"] for r in R.load(str(tmp_path / "records.jsonl")) if r["type"] == "event"] == ["stopped"]
     T.RUNLOG[0] = None
+
+
+def test_config_diffs():
+    assert R.config_diffs({"a": 1, "b": 2}, {"a": 1, "b": 2}) == []
+    assert R.config_diffs({"a": 1, "b": 2, "c": 3}, {"a": 9, "b": 2}) == [("a", 1, 9), ("c", 3, None)]
+    assert R.config_diffs(None, {"x": 1}) == [("x", None, 1)]
+    assert R.config_diffs({}, {}) == []
+    assert R.config_diffs({"a": True}, {"a": 1}) == [("a", True, 1)]   # True == 1, different settings
+    nan = float("nan")
+    assert R.config_diffs({"lr": nan}, {"lr": nan}) == []
+
+
+def test_latest_results(tmp_path):
+    db = str(tmp_path / "db.jsonl")
+    rid = R.add("run", db, name="r")
+    R.add("result", db, run=rid, metric="val_train", value=3.0, time="2026-01-01T00:00:00+0000")
+    R.add("result", db, run=rid, metric="val_train", value=2.0, time="2026-01-02T00:00:00+0000")
+    R.add("result", db, run=rid, metric="wiki_fixed", value=4.0)
+    cur = R.current(R.load(db))
+    assert R.latest_results(cur, rid) == {"val_train": 2.0, "wiki_fixed": 4.0}
+    assert R.latest_results(cur, "nope") == {}
+    cur["damaged"] = {"id": "damaged", "type": "result", "run": rid, "metric": "broken"}   # no value
+    cur["wordy"] = {"id": "wordy", "type": "result", "run": rid, "metric": "speed", "value": "fast"}
+    assert R.latest_results(cur, rid) == {"val_train": 2.0, "wiki_fixed": 4.0}
+
+
+def test_load_curve(tmp_path):
+    p = tmp_path / "metrics.jsonl"
+    p.write_text("\n".join([
+        json.dumps({"step": 0, "val_loss": 5.0}),
+        json.dumps({"step": 10, "val_loss": 4.0}),
+        "{broken",
+        json.dumps({"step": 10, "val_loss": 3.5}),          # a later line for a step wins
+        json.dumps({"step": 20, "loss": 1.0}),               # no val_loss here
+        json.dumps({"step": 20, "val_loss": "x"}),           # not a number
+        json.dumps([1, 2, 3]),                               # valid JSON, not a record
+        json.dumps({"step": True, "val_loss": 9.9}),         # a bool step is not a step
+    ]) + "\n")
+    assert R.load_curve(str(p), "val_loss") == {0: 5.0, 10: 3.5}
+    assert R.load_curve(str(p), "loss") == {20: 1.0}
+    assert R.load_curve(str(tmp_path / "missing.jsonl"), "val_loss") == {}
+    bad = tmp_path / "bad.bin"
+    bad.write_bytes(b'\xff\xfe not utf8\n{"step": 1, "val_loss": 2.0}\n')
+    assert R.load_curve(str(bad), "val_loss") == {1: 2.0}
+
+
+def test_cli_diff_and_curves(tmp_path, monkeypatch, capsys):
+    db = str(tmp_path / "db.jsonl")
+    a = R.add("run", db, name="run-a", config={"mode": "ttf", "lr": 3e-3, "steps": 100})
+    b = R.add("run", db, name="run-b", config={"mode": "bitnet", "lr": 3e-3, "steps": 100})
+    R.add("result", db, run=a, metric="val_train", value=4.470)
+    R.add("result", db, run=b, metric="val_train", value=4.522)
+    import scripts.results as S
+    monkeypatch.setattr(sys, "argv", ["results.py", "--db", db, "diff", "run-a", "run-b"])
+    S.main()
+    out = capsys.readouterr().out
+    assert "mode" in out and "ttf" in out and "bitnet" in out
+    assert "val_train" in out and "4.47" in out and "0.052" in out   # B - A delta column
+    for name, vals in (("run-a", {0: 5.0, 100: 4.5}), ("run-b", {0: 5.0, 100: 4.6})):
+        d = tmp_path / name
+        d.mkdir()
+        (d / "metrics.jsonl").write_text(
+            "".join(json.dumps({"step": s, "val_loss": v}) + "\n" for s, v in vals.items()))
+    monkeypatch.setattr(sys, "argv", ["results.py", "--db", db, "curves",
+                                      str(tmp_path / "run-a"), str(tmp_path / "run-b"),
+                                      "--metric", "val_loss"])
+    S.main()
+    out = capsys.readouterr().out
+    assert "100" in out and "4.5" in out and "4.6" in out
+    monkeypatch.setattr(sys, "argv", ["results.py", "--db", db, "curves",
+                                      str(tmp_path / "run-a"), "--metric", "val_loss", "--stride", "0"])
+    with pytest.raises(SystemExit):
+        S.main()
+    monkeypatch.setattr(sys, "argv", ["results.py", "--db", db, "curves",
+                                      str(tmp_path / "run-a"), str(tmp_path / "run-b"),
+                                      "--metric", "val_loss", "--stride", "1000"])
+    S.main()
+    rows = capsys.readouterr().out.splitlines()
+    assert len(rows) == 4 and rows[1].split()[0] == "0"      # header + step-0 row + 2 footers
+    for sub in ("a", "b"):                                    # duplicate basenames print full paths
+        d = tmp_path / sub / "run"
+        d.mkdir(parents=True)
+        (d / "metrics.jsonl").write_text(json.dumps({"step": 0, "val_loss": 1.0}) + "\n")
+    monkeypatch.setattr(sys, "argv", ["results.py", "--db", db, "curves",
+                                      str(tmp_path / "a" / "run"), str(tmp_path / "b" / "run"),
+                                      "--metric", "val_loss"])
+    S.main()
+    assert str(tmp_path / "a" / "run") in capsys.readouterr().out
 
 
 def test_current_skips_records_without_id():

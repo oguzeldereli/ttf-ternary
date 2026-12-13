@@ -261,7 +261,7 @@ tests/          pytest (-m "not gpu" on any machine; the rest on a CUDA GPU)
 examples/vit/   a CIFAR-100 ViT: TTF vs master weights vs full precision
 docs/           FORMULAS.md (the update in full), Q38.md (Flash-Next), OPTIONS_MAP.md (old flag names)
 paper/          the paper (PDF, LaTeX, figures)
-results/        runs.jsonl: every run behind the paper, with its configuration (python scripts/results.py table)
+results/        runs.jsonl: every run behind the paper, with its configuration (python scripts/results.py table / diff / curves; scripts/seed_demo.py writes practice runs)
 ```
 
 ## Citation
