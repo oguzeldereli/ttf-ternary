@@ -88,6 +88,7 @@ def test_config_diffs():
     assert R.config_diffs({"a": 1, "b": 2, "c": 3}, {"a": 9, "b": 2}) == [("a", 1, 9), ("c", 3, None)]
     assert R.config_diffs(None, {"x": 1}) == [("x", None, 1)]
     assert R.config_diffs({}, {}) == []
+    assert R.config_diffs({"a": True}, {"a": 1}) == [("a", True, 1)]   # True == 1, different settings
 
 
 def test_latest_results(tmp_path):
@@ -110,6 +111,8 @@ def test_load_curve(tmp_path):
         json.dumps({"step": 10, "val_loss": 3.5}),          # a later line for a step wins
         json.dumps({"step": 20, "loss": 1.0}),               # no val_loss here
         json.dumps({"step": 20, "val_loss": "x"}),           # not a number
+        json.dumps([1, 2, 3]),                               # valid JSON, not a record
+        json.dumps({"step": True, "val_loss": 9.9}),         # a bool step is not a step
     ]) + "\n")
     assert R.load_curve(str(p), "val_loss") == {0: 5.0, 10: 3.5}
     assert R.load_curve(str(p), "loss") == {20: 1.0}
@@ -139,6 +142,10 @@ def test_cli_diff_and_curves(tmp_path, monkeypatch, capsys):
     S.main()
     out = capsys.readouterr().out
     assert "100" in out and "4.5" in out and "4.6" in out
+    monkeypatch.setattr(sys, "argv", ["results.py", "--db", db, "curves",
+                                      str(tmp_path / "run-a"), "--metric", "val_loss", "--stride", "0"])
+    with pytest.raises(SystemExit):
+        S.main()
 
 
 def test_current_skips_records_without_id():

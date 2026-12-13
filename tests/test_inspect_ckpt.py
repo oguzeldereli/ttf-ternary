@@ -50,6 +50,15 @@ def test_torch_roundtrip(tmp_path):
     assert light["total_params"] == 5 and light["ternary"]["total"] == 0
 
 
+def test_empty_tensor_cli(tmp_path, capsys):
+    torch = pytest.importorskip("torch")
+    p = tmp_path / "ckpt.pt"
+    torch.save({"step": 1, "mode": "ttf", "cfg": {}, "model": {"e": torch.empty(0)}}, p)
+    assert I.main([str(p), "--hist"]) == 0
+    assert "e" in capsys.readouterr().out
+    assert I.main([str(p), "--top", "-1"]) == 2
+
+
 def test_cli_smoke(tmp_path, capsys):
     torch = pytest.importorskip("torch")
     p = tmp_path / "ckpt.pt"

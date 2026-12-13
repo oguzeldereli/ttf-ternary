@@ -99,6 +99,9 @@ def main(argv=None):
     ap.add_argument("--json", action="store_true", help="print the summary as JSON")
     ap.add_argument("--top", type=int, default=0, help="print only the first N tensors (0: all)")
     a = ap.parse_args(argv)
+    if a.top < 0:
+        print("inspect_ckpt: --top must be at least 0", file=sys.stderr)
+        return 2
     try:
         s = summarize_blob(load_blob(a.ckpt, hist=a.hist))
     except Exception as e:
@@ -117,7 +120,7 @@ def main(argv=None):
     rows = s["tensors"][:a.top] if a.top else s["tensors"]
     for r in rows:
         line = f"  {r['name']}  {r['numel']:,}  {r['dtype']}"
-        if "min" in r:
+        if r.get("min") is not None:
             line += f"  min {r['min']:.4g} max {r['max']:.4g} mean {r['mean']:.4g} zeros {r['zeros']:,}"
         if r["hist"] is not None:
             h = r["hist"]

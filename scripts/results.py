@@ -20,7 +20,10 @@ from ttf import results as R   # noqa: E402
 def _fmt(v):
     if v is None:
         return "-"
-    return f"{v:.6g}" if isinstance(v, float) else str(v)[:60]
+    if isinstance(v, float):
+        return f"{v:.6g}"
+    s = str(v)
+    return s if len(s) <= 60 else s[:59] + "~"
 
 
 def _one_run(cur, key):
@@ -160,6 +163,8 @@ def main():
                 delta = f"{vb - va:.6g}" if va is not None and vb is not None else "-"
                 print(f"{m:{w}s}  {_fmt(va):>12s}  {_fmt(vb):>12s}  {delta:>12s}")
     elif a.cmd == "curves":
+        if a.stride < 1:
+            sys.exit("--stride must be at least 1")
         curves = []
         for dd in a.dirs:
             p = os.path.join(dd, "metrics.jsonl")
@@ -169,7 +174,6 @@ def main():
             curves.append((os.path.basename(os.path.normpath(dd)), cv))
         steps = sorted({s for _, cv in curves for s in cv if s % a.stride == 0})
         heads = [n for n, _ in curves]
-        w = max([len(n) for n in heads] + [4])
         print(f"{'step':>8s}  " + "  ".join(f"{n:>12s}" for n in heads))
         for s in steps:
             print(f"{s:8d}  " + "  ".join(f"{_fmt(cv.get(s)):>12s}" for _, cv in curves))

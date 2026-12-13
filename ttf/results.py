@@ -174,7 +174,12 @@ def config_diffs(a, b):
     """the config keys on which two run configs differ, as (key, a_value, b_value) sorted by key; a missing
     key (or a missing config) reads as None"""
     a, b = a or {}, b or {}
-    return [(k, a.get(k), b.get(k)) for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)]
+    out = []
+    for k in sorted(set(a) | set(b)):
+        va, vb = a.get(k), b.get(k)
+        if va != vb or isinstance(va, bool) != isinstance(vb, bool):   # True == 1, but they are different settings
+            out.append((k, va, vb))
+    return out
 
 
 def latest_results(cur, run_id):
@@ -202,10 +207,13 @@ def load_curve(path, metric):
                 rec = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(rec, dict):
+                continue
             v, s = rec.get(metric), rec.get("step")
             if isinstance(s, float) and s.is_integer():
                 s = int(s)
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and isinstance(s, int):
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and isinstance(s, int) \
+                    and not isinstance(s, bool):
                 out[s] = float(v)
     return out
 

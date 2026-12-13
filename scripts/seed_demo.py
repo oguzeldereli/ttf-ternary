@@ -58,14 +58,17 @@ def write_demo_runs(root, seed=0, steps=1200, force=False):
             if eval_steps[-1] != steps:
                 eval_steps.append(steps)
             eval_set = set(eval_steps)
+            def emit_train(step):
+                base = final + 0.3 + (6.5 - final - 0.3) * math.exp(-step / 250)
+                emit(step, loss=base + rng.gauss(0.0, 0.03), loss_mean=base + rng.gauss(0.0, 0.01),
+                     lr=extra["lr"], touched_origin=0, tokens=(step + 1) * _TOKENS_PER_STEP)
             for step in range(0, steps + 1, 10):
                 if step in eval_set:
                     v = val_final if step == steps else _curve(rng, final, step, 6.2, 300, 0.01)
                     emit(step, val_loss=v, val_ppl=math.exp(v))
-                emit(step, loss=_curve(rng, final + 0.3, step, 6.5, 250, 0.03),
-                     loss_mean=_curve(rng, final + 0.3, step, 6.5, 250, 0.03),
-                     lr=extra["lr"], touched_origin=0,
-                     tokens=(step + 1) * _TOKENS_PER_STEP)
+                emit_train(step)
+            if steps % 10:
+                emit_train(steps)
             if steps not in eval_set:
                 emit(steps, val_loss=val_final, val_ppl=math.exp(val_final), final=True)
         lg.result("val_train", val_final, step=steps)
