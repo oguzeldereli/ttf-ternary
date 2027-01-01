@@ -9,8 +9,8 @@ of the 12-16 bytes of master weights plus Adam. A 23B-parameter model trains on 
 Qwen3.8-27B trains on one 24 GB card.
 
 The method is **two-timescale threshold flips (TTF)**. The Adam-normalised gradient (with a factored second moment)
-feeds a leaky accumulator kept at low rank. A weight moves one level when its accumulated evidence crosses a threshold,
-and the threshold is then spent from the accumulator. The trits are the only per-weight state.
+feeds a leaky accumulator, usually kept at low rank. A weight moves one level when its accumulated evidence crosses a threshold,
+and the threshold is then spent from the accumulator. There is no floating-point master copy of the weights.
 
 Paper: [*Training Ternary Language Models Without Master Weights*](paper/ttf_paper1_training.pdf) (in this repository;
 LaTeX source in [paper/](paper/)). It has every result below with its run, and an appendix of every mechanism tried.
@@ -69,7 +69,11 @@ python -m ttf.train --recipe demo-15m --mode bitnet --out-dir runs/demo-bitnet
 python -m ttf.train --recipe demo-15m --mode fp32 --lr 1.5e-3 --min-lr 1.5e-4 --out-dir runs/demo-fp32   # reference
 ```
 
-Measured on an RTX 4070 Ti Super, three seeds each (final validation loss; lower is better):
+Use a fresh output directory per run. To repeat the [issue #5](https://github.com/oguzeldereli/ttf-ternary/issues/5)
+comparison, pass `--seed 1337`, `--seed 2` and `--seed 3` separately. Earlier batched updates could leave
+invalid accumulators even with a finite loss. Start fresh for the demo if an older run was affected.
+
+Historical measurements on an RTX 4070 Ti Super, three seeds each (final validation loss, lower is better):
 
 | method | val loss (mean of 3) | seeds | time per run | peak VRAM |
 |---|---|---|---|---|
@@ -181,7 +185,7 @@ weight at every size: about one byte per weight at the 12 bits the accumulator t
 ## Memory and speed
 
 - **The fast path is on by default** for a native `--mode ttf` model with one micro-batch per step: the update from one
-  int8 dense gradient, turn / orthonormalisation / firing batched by layer shape (fp16 tensor-core Grams), the float
+  int8 dense gradient, low-rank updates batched by layer shape (fp16 tensor-core Grams), the float
   adapter, residual adds and SwiGLU inside the int8 kernels, the head's GEMMs and the attention forward on fp16 MMA
   with fp16 sums per block, a 12-bit state. Each part was A/B'd at 110M over three seeds (or is exact); `--no-NAME`
   turns one off. Per layer at 16 x 2048 tokens on a 4070 Ti Super, against bf16 AdamW (bf16 autocast, flash
@@ -194,6 +198,9 @@ weight at every size: about one byte per weight at the 12 bits the accumulator t
 - **Qwen3.8-27B on one 24 GB GPU:** 32k tokens per step (2 x 8 x 2048), peak 19.7 GB (`--recipe continue-27b`).
 - **Micro-batches without a dense gradient** (`--accum M`): each micro-batch's gradient enters the state and is
   dropped; 4 x 4 micro-batches match one pass of batch 16 (2.6733 vs 2.6728) at 3.1 instead of 7.4 GiB.
+- **Full-rank updates** in the single-batch dense-gradient path (including `demo-15m`) store the accumulator
+  directly. This takes less space than storing both factors and avoids a redundant QR step. Lower ranks keep
+  the previous basis for a layer if its batched Cholesky factorization fails, and still add the new evidence.
 - **12-bit state** (`--ttf-store fp12s`) matches 32-bit; at equal memory a higher rank in 12 bits beats a lower rank in
   32 (rank 340 at 12 bits 2.7086 vs rank 128 at 32 bits 2.8410).
 - **Checkpointing is chosen from measured memory** (`--ckpt-skip auto`, the default): blocks keep their activations
