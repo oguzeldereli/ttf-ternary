@@ -19,6 +19,7 @@ when that folder exists, else results/notes.jsonl, which git ignores); reading w
 from __future__ import annotations
 import fcntl
 import json
+import math
 import os
 import socket
 import subprocess
@@ -168,6 +169,55 @@ def current(records):
         first[r.get("id", k)] = k
         cur[k] = r
     return cur
+
+
+def config_diffs(a, b):
+    """the config keys on which two run configs differ, as (key, a_value, b_value) sorted by key; a missing
+    key (or a missing config) reads as None"""
+    a, b = a or {}, b or {}
+    def same(va, vb):
+        if isinstance(va, float) and isinstance(vb, float) and math.isnan(va) and math.isnan(vb):
+            return True
+        return va == vb and isinstance(va, bool) == isinstance(vb, bool)   # True == 1, but different settings
+    return [(k, a.get(k), b.get(k)) for k in sorted(set(a) | set(b)) if not same(a.get(k), b.get(k))]
+
+
+def latest_results(cur, run_id):
+    """{metric: value} for one run from the records in force, the latest record per metric"""
+    out = {}
+    for r in sorted(cur.values(), key=lambda x: x.get("time", "")):
+        v = r.get("value")
+        if r.get("type") == "result" and r.get("run") == run_id and isinstance(r.get("metric"), str) \
+                and isinstance(v, (int, float)) and not isinstance(v, bool):
+            out[r["metric"]] = v
+    return out
+
+
+def load_curve(path, metric):
+    """{step: value} for one numeric metric from a run's metrics.jsonl (the trainer's per-step lines and its
+    eval lines in one file); damaged lines and non-numeric values are skipped, a later line for a step wins,
+    and a missing file reads as an empty curve"""
+    out = {}
+    try:
+        f = open(path, encoding="utf-8", errors="replace")
+    except OSError:
+        return out
+    with f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            v, s = rec.get(metric), rec.get("step")
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and isinstance(s, int) \
+                    and not isinstance(s, bool):
+                out[s] = float(v)
+    return out
 
 
 def ingest(paths, db=None):
