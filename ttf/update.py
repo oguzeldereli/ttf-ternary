@@ -563,7 +563,22 @@ def _batchable(l, g, state, c):
     return key in state and not is_dense_state(state[key])
 
 
-def _borth(X):
+def _basis_cholesky(G):
+    """A singular Gram must not feed an invalid factor into a triangular solve."""
+    L, info = torch.linalg.cholesky_ex(G)
+    failed = (info != 0)[:, None, None]
+    eye = torch.eye(G.size(-1), dtype=G.dtype, device=G.device)
+    return torch.where(failed, eye, L), failed
+
+
+def _valid_basis(Y, previous, failed):
+    # The half-precision inverse can overflow even with a successful factorization.
+    # Retain just that layer's previous basis. It still receives the new evidence.
+    norm = torch.linalg.vector_norm(Y, ord=float("inf"), dim=(1, 2), keepdim=True)
+    return torch.where(failed | ~torch.isfinite(norm), previous, Y)
+
+
+def _borth(X, previous):
     """orthonormal bases of a batch of tall X [B, K, r]: two Cholesky QR passes (the first shifted by 1e-7 ||G||_F), the
     Gram and the triangular solve in full fp32 (torch batched Cholesky / trsm); only the span matters to TTF"""
     tf = torch.backends.cuda.matmul.allow_tf32
@@ -574,9 +589,10 @@ def _borth(X):
             G = Y.transpose(1, 2) @ Y
             if p == 0:
                 G.diagonal(dim1=1, dim2=2).add_(1e-7 * torch.linalg.matrix_norm(G).reshape(-1, 1))
-            L, _ = torch.linalg.cholesky_ex(G)
+            L, bad = _basis_cholesky(G)
+            failed = bad if p == 0 else failed | bad
             Y = torch.linalg.solve_triangular(L, Y.transpose(1, 2), upper=False).transpose(1, 2)
-        return Y
+        return _valid_basis(Y, previous, failed)
     finally:
         torch.backends.cuda.matmul.allow_tf32 = tf
 
@@ -595,7 +611,7 @@ def _h16(X, s=None):
     return scale_half(X, s)
 
 
-def _borth16(X):
+def _borth16(X, previous):
     """_borth with the Grams and the solves on the fp16 tensor cores: two Cholesky QR passes, Y <- Yh L^-T with L the
     fp32 Cholesky factor of the fp16 Gram (L^-1 by an fp32 triangular solve, r x r). The first pass's X scaled by a
     power of two per matrix (fp16 range); the second's Y has orthonormal-scale columns. Orthogonality ~3e-4 rms (b27
@@ -606,10 +622,11 @@ def _borth16(X):
         G = torch.bmm(Yh.transpose(1, 2), Yh, out_dtype=torch.float32)
         if p == 0:
             G.diagonal(dim1=1, dim2=2).add_(1e-7 * torch.linalg.matrix_norm(G).reshape(-1, 1))
-        L, _ = torch.linalg.cholesky_ex(G)
+        L, bad = _basis_cholesky(G)
+        failed = bad if p == 0 else failed | bad
         Li = torch.linalg.solve_triangular(L, torch.eye(L.shape[-1], device=L.device).expand_as(L), upper=False)
         Y = torch.bmm(Yh, Li.transpose(1, 2).half(), out_dtype=torch.float32)
-    return Y
+    return _valid_basis(Y, previous, failed)
 
 
 def ts_flush():
@@ -702,7 +719,7 @@ def _flush_group(its):
     else:
         X = torch.baddbmm(P.mul_(Bc).mul_(-lr_ratio), V, torch.bmm(U.transpose(1, 2), U))
     del P
-    Vn = _borth16(X) if BATCH_F16[0] else _borth(X)
+    Vn = _borth16(X, V) if BATCH_F16[0] else _borth(X, V)
     del X
     Q = torch.bmm(G, (Bc * Vn).to(lp), out_dtype=torch.float32) if lp != torch.float32 else torch.bmm(G, Bc * Vn)
     if BATCH_F16[0]:
@@ -756,7 +773,7 @@ def ts_layer(l, g, state, c):
     Per layer: v, the factored row x column EMA of g^2 (decay b2); u = -lr_ratio g / sqrt(v); A, the accumulator, rank
     r: A <- (1 - 1 / tau) A + u projected on its basis (V turns with the evidence); a trit moves by sign(A_ij)
     when |A_ij| >= theta (and stays in {-1, 0, 1}), and the move spends theta: A -= theta D (kept low-rank: U -= theta
-    D V). With --accum M > 1 every micro-batch's u enters the accumulator, normalised by the v of the steps before;
+    D V). With one dense gradient and full rank the update uses A directly. With --accum M > 1 every micro-batch's u enters the accumulator, normalised by the v of the steps before;
     v, the basis turn (_acc_turn), the firing and the spend once per step, on the last micro-batch."""
     from .kernel import unpack_rows, pack_rows
     if getattr(l, "ts_frozen", False):   # (a plug-in's frozen layer: its trits stay, no state)
@@ -784,16 +801,24 @@ def ts_layer(l, g, state, c):
             return
     if not torch.is_tensor(g):           # --dw factored: the backward passed (gy, x) instead of the dense gradient
         return _ts_layer_factored(l, g, state, c)
-    if BATCH[0] and _batchable(l, g, state, c):   # --ttf-batch-update: this layer's turn, orth and firing batched with
-        k_ = _bkey(l, state, c)                     # the next layers of its shape: a group runs once BATCH_N are queued
+    # A full-rank accumulator fits in fewer entries than its two factors.
+    # Keep the INT8 gradient and skip the redundant basis turn. At full
+    # width X can be singular, so batched Cholesky QR can lose the update.
+    r = getattr(l, "ts_rank", None) or c["r"]
+    M_ = int(c.get("micro") or 1)
+    # A rank reduction on resume can also retain a dense state at the storage break-even.
+    key = id(l)
+    was_dense = key in state and is_dense_state(state[key])
+    direct = (DENSE_G[0] and M_ == 1 and getattr(l, "codes", None) is None
+              and dense_acc(l, r) and (r >= min(l.N, l.K) or was_dense))
+    if not direct and BATCH[0] and _batchable(l, g, state, c):
+        k_ = _bkey(l, state, c)
         BATCHQ.setdefault(k_, []).append((l, g, state, c))   # (inside the backward, overlapping it), the rest after it
         if len(BATCHQ[k_]) >= BATCH_N[0]:
             with _rf("ttf.batch"):
                 _flush_group(BATCHQ.pop(k_))
         return
-    r, lr_ratio, theta, tau, b2 = c["r"], c["lr_ratio"], c["theta"], c["tau"], c["b2"]
-    r = getattr(l, "ts_rank", None) or r   # a layer's own accumulator rank (set by a plug-in, e.g. thin adapter factors)
-    M_ = int(c.get("micro") or 1)   # --accum M: the accumulator takes every micro-batch's u
+    lr_ratio, theta, tau, b2 = c["lr_ratio"], c["theta"], c["tau"], c["b2"]
     final_ = getattr(l, "_ts_final", True) if M_ > 1 else True   # firing and the spend only on the last one
     b2o = b2
     if M_ > 1:
@@ -801,8 +826,8 @@ def ts_layer(l, g, state, c):
     sa = _store_codec(c.get("store_a", ""))                                            # --ttf-store: real storage
     st = state.setdefault("_ts", {})
     off, dev = (c.get("offload", False) if getattr(l, "_ts_host", True) else False), g.device  # --ttf-offload async (--ttf-offload-keep)
-    key = id(l); t = _micro_t(l, st, key, M_, c)
-    if key in state and is_dense_state(state[key]):
+    t = _micro_t(l, st, key, M_, c)
+    if was_dense and not direct:
         raise SystemExit("--dw dense: this layer's TTF state is a dense accumulator (a --dw factored run's, "
                          "update.dense_acc); resume it with --dw factored")
     mic_nm = M_ > 1
@@ -900,6 +925,14 @@ def ts_layer(l, g, state, c):
     del v
     ra = min(r, l.N, l.K)
     lk = 1 - 1 / tau   # the leak: a memory of tau steps, whatever the step scale (since 6 Nov 2026)
+    if direct:
+        if key in state:
+            saved = _host_get(state, key, dev, off)
+            previous = load_dense(saved, l)
+            if not was_dense and not torch.isfinite(previous).all():
+                raise ValueError("Non-finite accumulator in the old checkpoint. Restart from a clean checkpoint or a fresh run.")
+            u.add_(previous, alpha=lk)
+        return _fire_dense(l, u, state, st, key, theta, c, sa, off)
     if mic_nm and key in state:   # --accum M > 1: the basis stays fixed within the step (every micro-batch's u is projected
         # on it: U += u_i V), and turns once, on the last micro-batch (_acc_turn); turning it per micro-batch lets each
         # micro-batch's noisier u rotate the evidence away (Qwen 0.8B, 1 x 16: +0.09 train loss by step 500, acc_q08a)
@@ -1340,7 +1373,6 @@ def _ts_dense_acc(l, fgb, ia, state, st, key, t, M_, final_, lk, lr_ratio, theta
     u = -lr diag(ia) (gy^T (x diag(ib))) on every one (one GEMM, the factors in bf16 as the low-rank products), and on
     the last the firing on A itself (|A| >= theta, legal moves; A -= spend theta D). Stored as the low-rank pair is (the
     --ttf-store codec, fp32 within the step with --ttf-step-fp32)"""
-    from .kernel import unpack_rows, pack_rows
     gy, x, ib = fgb[:3]
     A = load_dense(_host_get(state, key, dev, off), l) if key in state else None
     cs = lk if (t - 1) % M_ == 0 else 1.0
@@ -1357,6 +1389,12 @@ def _ts_dense_acc(l, fgb, ia, state, st, key, t, M_, final_, lk, lr_ratio, theta
         _host_put(state, key, store_dense(None if STEP_FP32[0] and not off else sa, A), off)
         return
     A = _dpm(A)            # data parallel: the micro-batches' terms are linear in g: one mean of the step's sum
+    return _fire_dense(l, A, state, st, key, theta, c, sa, off)
+
+
+def _fire_dense(l, A, state, st, key, theta, c, sa, off):
+    """Apply legal trit moves, spend their evidence and persist the remainder."""
+    from .kernel import unpack_rows, pack_rows
     before = l.wpacked.clone() if l.track else None
     if FIRE_FUSED[0] and A.is_cuda and A.dtype == torch.float32 and A.is_contiguous():   # (kernel.dense_fire: one pass)
         from .kernel import dense_fire

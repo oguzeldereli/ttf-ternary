@@ -1260,3 +1260,21 @@ def test_log_softmax_bf16():
         assert (got != ref).float().mean() < 0.02
         got32 = log_softmax_bf16(z.float())
         assert torch.equal(got32, got)
+
+
+@pytest.mark.parametrize("half", [False, True])
+def test_failed_basis_turn_still_adds_evidence(monkeypatch, half):
+    """When U is zero, the proposed basis vanishes even for a nonzero gradient."""
+    from ttf import update as up
+
+    monkeypatch.setattr(up, "BATCH_F16", [half])
+    monkeypatch.setattr(up, "BATCH_BF16", [True])
+    layer = _layer(128, 128, 0)
+    u = torch.zeros(128, 32, device=dev)
+    v = torch.eye(128, device=dev)[:, :32].contiguous()
+    state = {id(layer): (u, v)}
+    g = torch.ones(128, 128, device=dev)
+    up._flush_group([(layer, g, state, _cfg(r=32, b2=0., theta=100.))])
+    updated, basis = up._load_pair(state[id(layer)])
+    torch.testing.assert_close(basis, v)
+    torch.testing.assert_close(updated, -torch.ones_like(u))

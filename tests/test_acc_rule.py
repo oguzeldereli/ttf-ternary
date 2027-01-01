@@ -168,3 +168,64 @@ def test_leak_is_one_over_tau(dense):
     UP.ts_layer(l, (z.T @ x) if dense else (z, x), st, c)
     U, V = UP._load_pair(st[id(l)]); A1 = U @ V.T
     assert float((A1 - 0.99 * A0).norm() / A0.norm()) < 1e-3
+
+
+@pytest.mark.parametrize("N,K", [(32, 32), (64, 32), (32, 64)])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_full_rank_dense_gradient(monkeypatch, N, K, device):
+    """The single-batch update needs no basis even when the gradient loses rank."""
+    from ttf.kernel import unpack_rows
+
+    monkeypatch.setattr(UP, "DENSE_G", [True])
+    monkeypatch.setattr(UP, "BATCH", [True])
+    monkeypatch.setattr(UP, "BATCHQ", {})
+    layer = _Stub(N, K)
+    layer.wpacked = layer.wpacked.to(device)
+    state = {}
+    config = _cfg(r=min(N, K), micro=1, theta=1.5, tau=10., b2=0.)
+    w = torch.zeros(N, K, device=device)
+    a = torch.zeros_like(w)
+    for sign in (1., 1., 0., 1., 1., -1., -1., -1.):
+        g = torch.full_like(a, sign)
+        UP.ts_layer(layer, g, state, config)
+        assert not UP.BATCHQ
+        a = 0.9 * a - sign  # for b2=0 these gradients normalize to themselves
+        move = a.sign() * (a.abs() >= 1.5) * ((w + a.sign()).abs() <= 1)
+        a -= 1.5 * move
+        w += move
+        assert UP.is_dense_state(state[id(layer)])
+        torch.testing.assert_close(UP.load_dense(state[id(layer)], layer), a)
+        assert torch.equal(unpack_rows(layer.wpacked, K), w)
+
+
+@pytest.mark.parametrize("device,half", [
+    ("cpu", False),
+    pytest.param("cuda", False, marks=pytest.mark.gpu),
+    pytest.param("cuda", True, marks=pytest.mark.gpu),
+])
+def test_batched_orth_keeps_only_failed_layers_on_previous_basis(device, half):
+    # The first matrix is zero, the second loses rank on pass two, the third is healthy.
+    previous = torch.eye(64, device=device)[:, :32].expand(3, -1, -1)
+    x = torch.zeros_like(previous)
+    x[1:, 32:] = torch.eye(32, device=device)
+    x[1, :, -1] = 0
+    y = (UP._borth16 if half else UP._borth)(x, previous)
+    assert torch.equal(y[:2], previous[:2])
+    torch.testing.assert_close(y[2], x[2], rtol=1e-3, atol=1e-5)
+
+
+def test_dense_gradient_resume_pair(monkeypatch):
+    """A finite old pair is preserved across migration. Corruption cannot be repaired by resuming."""
+    monkeypatch.setattr(UP, "DENSE_G", [True])
+    layer = _Stub(32, 32)
+    config = _cfg(r=32, micro=1, tau=10.)
+    u = torch.eye(32)
+    state = {id(layer): (u, u)}
+    UP.ts_layer(layer, torch.zeros_like(u), state, config)
+    torch.testing.assert_close(UP.load_dense(state[id(layer)], layer), 0.9 * u)
+    # The resume code keeps an existing dense state at the storage break-even.
+    UP.ts_layer(layer, torch.zeros_like(u), state, dict(config, r=16))
+    torch.testing.assert_close(UP.load_dense(state[id(layer)], layer), 0.81 * u)
+    state[id(layer)] = (u * float("nan"), u)
+    with pytest.raises(ValueError, match="Non-finite accumulator"):
+        UP.ts_layer(layer, torch.zeros_like(u), state, config)
